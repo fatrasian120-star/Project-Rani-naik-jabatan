@@ -1,0 +1,117 @@
+name: render-rani
+# CARA PAKAI (cukup 2 file di root repo):
+#   1) file ini  -> .github/workflows/render-rani.yml
+#   2) rani-short.zip  (upload ke root repo)
+# Setiap upload/ganti rani-short.zip, workflow otomatis: unzip -> render paralel 20 job -> gabung dengan narasi+SFX -> final.mp4
+# Mau cek still saja? Actions > render-rani > Run workflow > mode "stills".
+on:
+  push:
+    paths: ["rani-short.zip"]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "full = video penuh, stills = cek gambar saja"
+        type: choice
+        options: [full, stills]
+        default: full
+      stills:
+        description: "Detik untuk still (pisah koma)"
+        default: "0.8,5.5,10,15,30,44.8,49.4,57.5,66.5,73.9"
+      shards:
+        description: "Jumlah job paralel (maks 20 di akun gratis)"
+        default: "20"
+
+env:
+  MODE: ${{ inputs.mode || 'full' }}
+  SHARDS: ${{ inputs.shards || '20' }}
+  STILLS: ${{ inputs.stills || '0.8,5.5,10,15,30,44.8,49.4,57.5,66.5,73.9' }}
+
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cek zip
+        run: |
+          test -f rani-short.zip || { echo "::error::rani-short.zip tidak ada di root repo"; exit 1; }
+          unzip -l rani-short.zip | grep -q "tools/render.mjs" || { echo "::error::isi zip tidak lengkap (tools/render.mjs tidak ada)"; exit 1; }
+      - id: m
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, math
+          frames, shards = 2224, max(1, min(20, int("${{ env.SHARDS }}")))
+          per = math.ceil(frames / shards)
+          items = [{"id": i, "a": i * per, "b": min(frames, (i + 1) * per)} for i in range(shards) if i * per < frames]
+          print("matrix=" + json.dumps({"include": items}))
+          PY
+
+  stills:
+    needs: prep
+    if: ${{ (inputs.mode || 'full') == 'stills' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - name: Unzip + install
+        run: |
+          unzip -q rani-short.zip -d work
+          ROOT=$(dirname "$(dirname "$(find work -path '*tools/render.mjs' | head -1)")")
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          cd "$ROOT" && npm install --no-audit --no-fund
+      - name: Render stills
+        run: cd "$ROOT" && node tools/render.mjs --stills "$STILLS" --out out/stills
+      - uses: actions/upload-artifact@v4
+        with: {name: stills, path: "${{ env.ROOT }}/out/stills/*.png"}
+
+  render:
+    needs: prep
+    if: ${{ (inputs.mode || 'full') == 'full' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prep.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - name: Unzip + install
+        run: |
+          unzip -q rani-short.zip -d work
+          ROOT=$(dirname "$(dirname "$(find work -path '*tools/render.mjs' | head -1)")")
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          cd "$ROOT" && npm install --no-audit --no-fund
+      - name: Render frame ${{ matrix.a }}-${{ matrix.b }}
+        run: cd "$ROOT" && node tools/render.mjs --range ${{ matrix.a }}-${{ matrix.b }} --out out/frames
+      - name: Encode chunk
+        run: |
+          cd "$ROOT"
+          ffmpeg -y -hide_banner -loglevel error -framerate 30 -start_number ${{ matrix.a }} -i out/frames/%05d.png \
+            -c:v libx264 -preset slow -crf 14 -pix_fmt yuv420p -g 30 -bf 0 chunk-${{ matrix.id }}.mp4
+      - uses: actions/upload-artifact@v4
+        with: {name: "chunk-${{ matrix.id }}", path: "${{ env.ROOT }}/chunk-${{ matrix.id }}.mp4"}
+
+  assemble:
+    needs: render
+    if: ${{ (inputs.mode || 'full') == 'full' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip
+        run: |
+          unzip -q rani-short.zip -d work
+          echo "AUDIO=$(find work -name final_audio.wav | head -1)" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with: {path: chunks, pattern: "chunk-*"}
+      - name: Gabung video + narasi/SFX
+        run: |
+          for f in $(ls chunks/*/chunk-*.mp4 | sort -V); do echo "file '$PWD/$f'"; done > list.txt
+          cat list.txt
+          ffmpeg -y -hide_banner -loglevel error -f concat -safe 0 -i list.txt -c copy video_silent.mp4
+          ffmpeg -y -hide_banner -loglevel error -i video_silent.mp4 -i "$AUDIO" \
+            -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -ar 48000 -shortest -movflags +faststart final.mp4
+          ffprobe -v error -show_entries format=duration:stream=codec_name,width,height -of default=nw=1 final.mp4
+      - uses: actions/upload-artifact@v4
+        with: {name: final-video, path: final.mp4}
